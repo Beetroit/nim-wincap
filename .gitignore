@@ -1,0 +1,6 @@
+nimcache/
+*.exe
+*.out
+*.o
+build/
+scratch/
