@@ -17,13 +17,16 @@ type
     dxgiCap: DxgiCapturer
     gdiCap: GdiCapturer
     dxgiEnabled: bool
+    dxgiSeeded: bool
 
 proc close*(s: var CaptureSession) =
   s.dxgiCap.close()
   s.gdiCap.close()
   s.dxgiEnabled = false
+  s.dxgiSeeded = false
 
 proc tryInitDxgi(s: var CaptureSession) =
+  s.dxgiSeeded = false
   if s.preferBackend == cbGdi:
     s.dxgiEnabled = false
     return
@@ -34,6 +37,18 @@ proc tryInitDxgi(s: var CaptureSession) =
     s.dxgiEnabled = false
     if s.preferBackend == cbDxgi:
       raise
+
+proc shouldSeedFromGdi*(
+  dxgiSeeded: bool,
+  totalChanges: int,
+  preferBackend: CaptureBackend
+): bool {.inline.} =
+  ## Return true when a fresh DXGI session has not yet observed a real desktop update
+  ## (dirty/move rects == 0) and should seed from GDI instead of returning a stale surface.
+  (not dxgiSeeded) and totalChanges <= 0 and preferBackend != cbDxgi
+
+proc isDxgiSeeded*(s: CaptureSession): bool {.inline.} =
+  s.dxgiSeeded
 
 proc initCaptureSession*(
   targetRect: Rect = primaryMonitor().rect,
@@ -62,9 +77,15 @@ proc grabFrame*(
     case acq.status
     of dsOk:
       if acq.frame.isSome:
-        return acq.frame.get()
+        if acq.totalChanges > 0:
+          s.dxgiSeeded = true
+          return acq.frame.get()
+        if not shouldSeedFromGdi(s.dxgiSeeded, acq.totalChanges, s.preferBackend):
+          return acq.frame.get()
+        # First frame on a fresh DuplicateOutput had zero dirty/move rects:
+        # fall through to GDI so we never return a blank/stale initial buffer.
     of dsTimeout:
-      if acq.frame.isSome:
+      if s.dxgiSeeded and acq.frame.isSome:
         var reused = acq.frame.get()
         reused.dirtyRects = @[]
         if reused.origin == region:
@@ -76,6 +97,7 @@ proc grabFrame*(
         s.tryInitDxgi()
       except WincapError:
         s.dxgiEnabled = false
+        s.dxgiSeeded = false
 
   if s.preferBackend == cbDxgi:
     raise newException(WincapError, "DXGI capture unavailable after access loss or timeout.")

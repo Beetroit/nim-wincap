@@ -2,6 +2,12 @@ import std/[options, unittest]
 import ../src/nim_wincap
 
 suite "capture session":
+  test "first-frame GDI seed decision matrix":
+    check shouldSeedFromGdi(dxgiSeeded = false, totalChanges = 0, preferBackend = cbAuto)
+    check not shouldSeedFromGdi(dxgiSeeded = false, totalChanges = 1, preferBackend = cbAuto)
+    check not shouldSeedFromGdi(dxgiSeeded = true, totalChanges = 0, preferBackend = cbAuto)
+    check not shouldSeedFromGdi(dxgiSeeded = false, totalChanges = 0, preferBackend = cbDxgi)
+
   test "auto session captures and encodes end-to-end":
     enableDpiAwareness()
     let prim = primaryMonitor().rect
