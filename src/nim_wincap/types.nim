@@ -54,9 +54,14 @@ type
     msBracket   ## Hollow corner brackets around target (never covers small controls)
     msRing      ## Thin hollow ring around target
 
+  GridMode* = enum
+    gmNormalized = "normalized"  ## 0..1000 labels (legacy)
+    gmPhysical = "physical"      ## Physical desktop pixel coordinates from frame.origin
+
   AnnotateOptions* = object
     drawGrid*: bool
-    gridStep*: int              ## Default 100 on a 0..1000 grid
+    gridMode*: GridMode         ## Coordinate system for grid labels (default normalized)
+    gridStep*: int              ## Step size (0..1000 for normalized; physical px for physical, <=0 auto)
     clickPos*: Option[Point]    ## Physical desktop coordinate
     cursorPos*: Option[Point]   ## Physical desktop coordinate
     markerStyle*: MarkerStyle
@@ -129,6 +134,7 @@ proc mimeTypeFor*(fmt: ImageFormat): string {.inline.} =
 proc defaultAnnotateOptions*(): AnnotateOptions =
   AnnotateOptions(
     drawGrid: false,
+    gridMode: gmNormalized,
     gridStep: 100,
     clickPos: none(Point),
     cursorPos: none(Point),

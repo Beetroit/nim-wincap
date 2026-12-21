@@ -38,3 +38,24 @@ suite "annotate":
     opts.cursorPos = some(Point(x: 398, y: 298))
     let outFrame = annotateFrame(base, opts)
     check outFrame.isValid
+
+  test "physical grid draws exact desktop coordinates including negative monitors":
+    check choosePhysicalGridStep(3840) == 500
+    check choosePhysicalGridStep(400) == 50
+    var base = makeWhiteFrame(400, 300)
+    base.origin = Rect(left: -200, top: -100, right: 200, bottom: 200)
+    var opts = defaultAnnotateOptions()
+    opts.drawGrid = true
+    opts.gridMode = gmPhysical
+    opts.gridStep = 100
+    let outFrame = annotateFrame(base, opts)
+    check outFrame.isValid
+    # Physical x = -100 maps to px = 100, x = 0 maps to px = 200, x = 100 maps to px = 300
+    check pixelAt(outFrame, 100, 0) == [255'u8, 210'u8, 0'u8]
+    check pixelAt(outFrame, 200, 0) == [255'u8, 210'u8, 0'u8]
+    check pixelAt(outFrame, 300, 0) == [255'u8, 210'u8, 0'u8]
+    # Physical y = 0 maps to py = 100, y = 100 maps to py = 200
+    check pixelAt(outFrame, 0, 100) == [255'u8, 210'u8, 0'u8]
+    check pixelAt(outFrame, 0, 200) == [255'u8, 210'u8, 0'u8]
+    # Off-grid interior point stays untouched white
+    check pixelAt(outFrame, 150, 150) == [255'u8, 255'u8, 255'u8]

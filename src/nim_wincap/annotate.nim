@@ -13,8 +13,8 @@ const
   ColHalo: ColorBgra = [20'u8, 20'u8, 20'u8, 255'u8]     # Dark halo
   ColCursor: ColorBgra = [255'u8, 230'u8, 0'u8, 255'u8]  # Bright cyan
 
-# Minimal 3x5 bitmap font for digits '0'..'9'.
-const DigitGlyphs: array[10, array[5, uint8]] = [
+# Minimal 3x5 bitmap font for digits '0'..'9' and '-' (index 10).
+const DigitGlyphs: array[11, array[5, uint8]] = [
   [0b111'u8, 0b101, 0b101, 0b101, 0b111], # 0
   [0b010'u8, 0b110, 0b010, 0b010, 0b111], # 1
   [0b111'u8, 0b001, 0b111, 0b100, 0b111], # 2
@@ -25,6 +25,7 @@ const DigitGlyphs: array[10, array[5, uint8]] = [
   [0b111'u8, 0b001, 0b010, 0b010, 0b010], # 7
   [0b111'u8, 0b101, 0b111, 0b101, 0b111], # 8
   [0b111'u8, 0b101, 0b111, 0b001, 0b111], # 9
+  [0b000'u8, 0b000, 0b111, 0b000, 0b000], # -
 ]
 
 proc setPixel(f: var Frame, x, y: int, col: ColorBgra) {.inline.} =
@@ -60,16 +61,68 @@ proc drawLineV(f: var Frame, x, y0, y1: int, col: ColorBgra) =
 
 proc drawDigits(f: var Frame, x, y: int, text: string, fg, bg: ColorBgra) =
   let totalW = text.len * 4 + 3
-  fillRect(f, x, y, x + totalW, y + 7, bg)
-  var cx = x + 2
+  let lx = max(0, min(f.width - totalW, x))
+  let ty = max(0, min(f.height - 7, y))
+  fillRect(f, lx, ty, lx + totalW, ty + 7, bg)
+  var cx = lx + 2
   for ch in text:
-    if ch >= '0' and ch <= '9':
-      let g = DigitGlyphs[ord(ch) - ord('0')]
+    let idx =
+      if ch >= '0' and ch <= '9': ord(ch) - ord('0')
+      elif ch == '-': 10
+      else: -1
+    if idx >= 0:
+      let g = DigitGlyphs[idx]
       for row in 0 .. 4:
         for col in 0 .. 2:
           if ((g[row] shr (2 - col)) and 1'u8) != 0:
-            setPixel(f, cx + col, y + 1 + row, fg)
+            setPixel(f, cx + col, ty + 1 + row, fg)
     cx += 4
+
+proc choosePhysicalGridStep*(spanPx: int32, targetLines: int = 8): int =
+  ## Pick a clean human-readable physical pixel grid spacing for `spanPx`.
+  let span = max(1, int(spanPx))
+  let raw = span / max(1, targetLines)
+  const Candidates = [10, 20, 25, 50, 100, 200, 250, 400, 500, 800, 1000]
+  for c in Candidates:
+    if float(c) >= raw:
+      return c
+  1000
+
+proc drawPhysicalGrid(f: var Frame, step: int) =
+  let orig = f.origin
+  let ow = max(1'i32, orig.width)
+  let oh = max(1'i32, orig.height)
+  let st =
+    if step <= 0:
+      choosePhysicalGridStep(max(ow, oh), targetLines = 9)
+    else:
+      max(10, step)
+
+  let startX = int32(floor(float(orig.left) / float(st)) * float(st))
+  var vx = if startX < orig.left: startX + int32(st) else: startX
+  if vx == orig.left:
+    vx += int32(st)
+  while vx < orig.right:
+    let px = max(0, min(f.width - 1, int(round((float(vx - orig.left) / float(ow)) * float(f.width)))))
+    var y = 0
+    while y < f.height:
+      drawLineV(f, px, y, min(f.height - 1, y + 4), ColGrid)
+      y += 12
+    drawDigits(f, px + 2, 2, $vx, ColGrid, ColLabelBg)
+    vx += int32(st)
+
+  let startY = int32(floor(float(orig.top) / float(st)) * float(st))
+  var vy = if startY < orig.top: startY + int32(st) else: startY
+  if vy == orig.top:
+    vy += int32(st)
+  while vy < orig.bottom:
+    let py = max(0, min(f.height - 1, int(round((float(vy - orig.top) / float(oh)) * float(f.height)))))
+    var x = 0
+    while x < f.width:
+      drawLineH(f, x, min(f.width - 1, x + 4), py, ColGrid)
+      x += 12
+    drawDigits(f, 2, py + 2, $vy, ColGrid, ColLabelBg)
+    vy += int32(st)
 
 proc drawGrid(f: var Frame, step: int) =
   let st = max(50, min(500, step))
@@ -137,7 +190,11 @@ proc annotateFrame*(frame: Frame, opts: AnnotateOptions): Frame =
     raise newException(WincapError, "Cannot annotate invalid frame.")
   result = frame
   if opts.drawGrid:
-    drawGrid(result, opts.gridStep)
+    case opts.gridMode
+    of gmNormalized:
+      drawGrid(result, opts.gridStep)
+    of gmPhysical:
+      drawPhysicalGrid(result, opts.gridStep)
 
   var mappedClick: Option[tuple[x, y: int]] = none(tuple[x, y: int])
   if opts.clickPos.isSome and opts.markerStyle != msNone:
