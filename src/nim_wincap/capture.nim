@@ -69,11 +69,13 @@ proc activeBackend*(s: CaptureSession): CaptureBackend {.inline.} =
 proc grabFrame*(
   s: var CaptureSession,
   region: Rect = s.targetRect,
-  timeoutMs: uint32 = 50
+  timeoutMs: uint32 = 50,
+  maxWidth: int = 0
 ): Frame =
-  ## Capture `region` using DXGI when active, automatically recovering on access loss or falling back to GDI.
+  ## Capture `region` using DXGI when active (with optional GPU VideoProcessor downscale),
+  ## automatically recovering on access loss or falling back to GDI.
   if s.dxgiEnabled and s.dxgiCap.isOpen:
-    let acq = s.dxgiCap.acquire(region, timeoutMs = timeoutMs)
+    let acq = s.dxgiCap.acquireScaled(region, maxWidth = maxWidth, timeoutMs = timeoutMs)
     case acq.status
     of dsOk:
       if acq.frame.isSome:
@@ -88,9 +90,9 @@ proc grabFrame*(
       if s.dxgiSeeded and acq.frame.isSome:
         var reused = acq.frame.get()
         reused.dirtyRects = @[]
-        if reused.origin == region:
+        if reused.origin == region and (maxWidth <= 0 or reused.width <= maxWidth):
           return reused
-        # Region changed since last DXGI frame; fall through to GDI for exact crop.
+        # Region or scale changed since last DXGI frame; fall through to GDI for exact crop.
     of dsAccessLost:
       # Attempt one clean re-init; fall back to GDI for this frame if unavailable.
       try:
@@ -101,14 +103,17 @@ proc grabFrame*(
 
   if s.preferBackend == cbDxgi:
     raise newException(WincapError, "DXGI capture unavailable after access loss or timeout.")
-  s.gdiCap.captureRegion(region)
+  let gdiFrame = s.gdiCap.captureRegion(region)
+  if maxWidth > 0 and gdiFrame.width > maxWidth:
+    return downscaleFrame(gdiFrame, maxWidth)
+  gdiFrame
 
 proc encodeFrame*(
   frame: Frame,
-  format: ImageFormat = ifWebpLossless,
+  format: ImageFormat = ifJpeg,
   quality: int = 78
 ): EncodedImage =
-  ## Encode a Frame using native WIC (JPEG/PNG) or pure-Nim WebP (lossless/lossy).
+  ## Encode a Frame using native WIC (JPEG/PNG default) or opt-in pure-Nim WebP (-d:withWebp).
   case format
   of ifJpeg, ifPng:
     encodeWic(frame, format, quality = quality)
@@ -117,26 +122,23 @@ proc encodeFrame*(
   of ifWebpLossy:
     encodeWebpFrame(frame, lossless = false, quality = quality)
 
-proc captureAndEncode*(
-  s: var CaptureSession,
-  region: Rect = s.targetRect,
+proc encodeExistingFrame*(
+  raw: Frame,
   maxWidth: int = 1280,
-  format: ImageFormat = ifWebpLossless,
+  format: ImageFormat = ifJpeg,
   quality: int = 78,
   annotate: AnnotateOptions = defaultAnnotateOptions(),
-  timeoutMs: uint32 = 50
+  startTime: MonoTime = getMonoTime()
 ): CaptureResult =
-  ## Full pipeline: grab -> downscale -> annotate -> encode.
-  let t0 = getMonoTime()
-  let raw = s.grabFrame(region, timeoutMs = timeoutMs)
-  let scaled = downscaleFrame(raw, maxWidth)
+  ## Downscale (if needed), annotate, and encode an already-captured Frame (zero duplicate grab).
+  let scaled = if maxWidth > 0 and raw.width > maxWidth: downscaleFrame(raw, maxWidth) else: raw
   let marked =
     if annotate.drawGrid or annotate.clickPos.isSome or annotate.cursorPos.isSome:
       annotateFrame(scaled, annotate)
     else:
       scaled
   let enc = encodeFrame(marked, format = format, quality = quality)
-  let ms = int(inMilliseconds(getMonoTime() - t0))
+  let ms = int(inMilliseconds(getMonoTime() - startTime))
   CaptureResult(
     frame: marked,
     encoded: enc,
@@ -144,29 +146,46 @@ proc captureAndEncode*(
     dirtyRectCount: raw.dirtyRects.len
   )
 
+proc captureAndEncode*(
+  s: var CaptureSession,
+  region: Rect = s.targetRect,
+  maxWidth: int = 1280,
+  format: ImageFormat = ifJpeg,
+  quality: int = 78,
+  annotate: AnnotateOptions = defaultAnnotateOptions(),
+  timeoutMs: uint32 = 50
+): CaptureResult =
+  ## Full pipeline: grab (with GPU downscale when supported) -> annotate -> encode.
+  let t0 = getMonoTime()
+  let raw = s.grabFrame(region, timeoutMs = timeoutMs, maxWidth = maxWidth)
+  encodeExistingFrame(raw, maxWidth = maxWidth, format = format, quality = quality, annotate = annotate, startTime = t0)
+
 proc waitForSettle*(
   s: var CaptureSession,
   region: Rect = s.targetRect,
   baseline: Option[Frame] = none(Frame),
-  minWaitMs: int = 180,
-  pollMs: int = 80,
-  maxWaitMs: int = 1200,
+  minWaitMs: int = 40,
+  pollMs: int = 45,
+  maxWaitMs: int = 700,
+  maxWidth: int = 0,
   roi: Option[Rect] = none(Rect)
 ): SettleResult =
-  ## Wait minWaitMs, then poll until the region stabilizes using DXGI dirty rects
-  ## or tile-max RGB + optional action-ROI diffing.
+  ## Wait minWaitMs, then poll until the region stabilizes using DXGI AcquireNextFrame
+  ## timeout waits (zero redundant sleep!) or tile-max RGB + optional action-ROI diffing.
   let t0 = getMonoTime()
   if minWaitMs > 0:
     sleep(minWaitMs)
 
   let deadline = t0 + initDuration(milliseconds = max(0, maxWaitMs))
-  var prev = s.grabFrame(region, timeoutMs = uint32(max(20, pollMs)))
+  let waitSlice = max(15, pollMs)
+  var prev = s.grabFrame(region, timeoutMs = uint32(waitSlice), maxWidth = maxWidth)
   var settled = false
   var changedAny = prev.dirtyRects.len > 0
 
   while getMonoTime() < deadline:
-    sleep(max(20, pollMs))
-    let curr = s.grabFrame(region, timeoutMs = uint32(max(20, pollMs)))
+    if prev.backend != cbDxgi:
+      sleep(waitSlice)
+    let curr = s.grabFrame(region, timeoutMs = uint32(waitSlice), maxWidth = maxWidth)
     let stepDiff =
       if curr.backend == cbDxgi and curr.dirtyRects.len == 0:
         summarizeDirtyRects(curr.dirtyRects, region)

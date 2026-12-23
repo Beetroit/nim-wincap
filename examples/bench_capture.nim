@@ -49,9 +49,15 @@ proc main() =
   let msResize = inMilliseconds(getMonoTime() - tResize)
   echo fmt"Downscale to {scaled.width}x{scaled.height}: {msResize} ms"
 
+  # GPU-scaled grab + WIC JPEG end-to-end
+  let tCap = getMonoTime()
+  let capRes = sess.captureAndEncode(prim.rect, maxWidth = 1280, format = ifJpeg, quality = 78, timeoutMs = 100)
+  let msCap = inMilliseconds(getMonoTime() - tCap)
+  echo fmt"captureAndEncode (1280 JPEG): {capRes.encoded.width}x{capRes.encoded.height}, {capRes.encoded.data.len} bytes in {msCap} ms"
+
   # Encode comparisons
   for (fmtKind, q) in [(ifJpeg, 78), (ifPng, 100), (ifWebpLossless, 100), (ifWebpLossy, 78)]:
-    when defined(noWebp):
+    when not defined(withWebp):
       if fmtKind in {ifWebpLossless, ifWebpLossy}:
         continue
     let tEnc = getMonoTime()

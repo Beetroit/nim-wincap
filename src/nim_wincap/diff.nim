@@ -134,3 +134,60 @@ proc diffFrames*(
     roiDiff: roiDelta,
     changedBbox: (if bbox.isEmpty: none(Rect) else: some(bbox))
   )
+
+proc frameHash64*(frame: Frame, stride: int = 4): uint64 {.gcsafe.} =
+  ## Fast strided FNV-1a 64-bit hash over BGR pixels for O(1) unchanged-frame identity checks.
+  if not frame.isValid:
+    return 0'u64
+  var h = 14695981039346656037'u64
+  let prime = 1099511628211'u64
+  let step = max(1, stride)
+  let total = frame.width * frame.height
+  var i = 0
+  while i < total:
+    let off = i * 4
+    let v = uint64(frame.bgra[off]) or (uint64(frame.bgra[off + 1]) shl 8) or (uint64(frame.bgra[off + 2]) shl 16)
+    h = (h xor v) * prime
+    i += step
+  h = (h xor uint64(frame.width)) * prime
+  h = (h xor uint64(frame.height)) * prime
+  h
+
+proc computeDeltaCrop*(prev, curr: Frame, padPx: int32 = 32,
+                       maxAreaRatio: float = 0.35,
+                       tileCols: int = 16, tileRows: int = 9,
+                       tileThreshold: float = 2.0): DeltaCropPlan {.gcsafe.} =
+  ## Decide whether to skip (unchanged), crop only the dirty bounding box (delta),
+  ## or send the full frame. Uses DXGI dirty rects when available and matching curr.origin.
+  if not prev.isValid or not curr.isValid or prev.width != curr.width or prev.height != curr.height or prev.origin != curr.origin:
+    return DeltaCropPlan(kind: dckFull, crop: curr.origin, areaRatio: 1.0, changedPct: 100.0)
+
+  var diff = diffFrames(prev, curr, tileCols = tileCols, tileRows = tileRows, tileThreshold = tileThreshold)
+  if curr.backend == cbDxgi and curr.dirtyRects.len > 0:
+    let dxgiDiff = summarizeDirtyRects(curr.dirtyRects, curr.origin)
+    if dxgiDiff.changed and dxgiDiff.changedBbox.isSome:
+      # Prefer tighter DXGI dirty bbox only when diffFrames agrees the image actually changed.
+      if diff.changed and dxgiDiff.changedBbox.get().area < diff.changedBbox.get().area:
+        diff.changedBbox = dxgiDiff.changedBbox
+        diff.changedPct = dxgiDiff.changedPct
+
+  if not diff.changed or diff.changedBbox.isNone:
+    return DeltaCropPlan(kind: dckUnchanged, crop: Rect(), areaRatio: 0.0, changedPct: 0.0)
+
+  let rawBox = diff.changedBbox.get()
+  let padded = Rect(
+    left: rawBox.left - padPx,
+    top: rawBox.top - padPx,
+    right: rawBox.right + padPx,
+    bottom: rawBox.bottom + padPx
+  )
+  let clipped = intersect(curr.origin, padded)
+  if clipped.isEmpty:
+    return DeltaCropPlan(kind: dckFull, crop: curr.origin, areaRatio: 1.0, changedPct: diff.changedPct)
+
+  let totalArea = max(1'i64, curr.origin.area)
+  let ratio = float(clipped.area) / float(totalArea)
+  if ratio <= maxAreaRatio:
+    DeltaCropPlan(kind: dckDelta, crop: clipped, areaRatio: ratio, changedPct: diff.changedPct)
+  else:
+    DeltaCropPlan(kind: dckFull, crop: curr.origin, areaRatio: ratio, changedPct: diff.changedPct)

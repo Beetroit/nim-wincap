@@ -34,30 +34,14 @@ proc readHGlobalStream(stream: ptr IStream): seq[uint8] =
   finally:
     discard GlobalUnlock(hmem)
 
-proc bgraToBgr24(bgra: openArray[uint8], width, height: int): seq[uint8] =
-  let count = width * height
-  result = newSeq[uint8](count * 3)
-  var si = 0
-  var di = 0
-  for _ in 0 ..< count:
-    result[di] = bgra[si]
-    result[di + 1] = bgra[si + 1]
-    result[di + 2] = bgra[si + 2]
-    si += 4
-    di += 3
+var
+  gWicFactory {.threadvar.}: ptr IWICImagingFactory
+  gWicComOwned {.threadvar.}: bool
 
-proc encodeWic*(frame: Frame, format: ImageFormat, quality: int = 80): EncodedImage =
-  ## Encode a BGRA Frame to JPEG or PNG using native Windows WIC.
-  if not frame.isValid:
-    raise newException(WincapError, "Cannot encode invalid frame.")
-  if format notin {ifJpeg, ifPng}:
-    raise newException(WincapError, "encodeWic only supports ifJpeg and ifPng, got " & $format)
-
-  let ownsCom = ensureComInitialized()
-  defer:
-    if ownsCom:
-      CoUninitialize()
-
+proc getThreadWicFactory(): ptr IWICImagingFactory =
+  if gWicFactory != nil:
+    return gWicFactory
+  gWicComOwned = ensureComInitialized()
   var factory: ptr IWICImagingFactory = nil
   checkHr(
     CoCreateInstance(
@@ -69,8 +53,29 @@ proc encodeWic*(frame: Frame, format: ImageFormat, quality: int = 80): EncodedIm
     ),
     "CoCreateInstance(WICImagingFactory)"
   )
-  defer:
-    if factory != nil: discard factory.Release()
+  gWicFactory = factory
+  gWicFactory
+
+proc bgraToBgr24(bgra: openArray[uint8], width, height: int): seq[uint8] =
+  let count = width * height
+  result = newSeqUninitialized[uint8](count * 3)
+  var si = 0
+  var di = 0
+  for _ in 0 ..< count:
+    result[di] = bgra[si]
+    result[di + 1] = bgra[si + 1]
+    result[di + 2] = bgra[si + 2]
+    si += 4
+    di += 3
+
+proc encodeWic*(frame: Frame, format: ImageFormat, quality: int = 80): EncodedImage =
+  ## Encode a BGRA Frame to JPEG or PNG using native Windows WIC with cached thread-local factory.
+  if not frame.isValid:
+    raise newException(WincapError, "Cannot encode invalid frame.")
+  if format notin {ifJpeg, ifPng}:
+    raise newException(WincapError, "encodeWic only supports ifJpeg and ifPng, got " & $format)
+
+  let factory = getThreadWicFactory()
 
   var stream: ptr IStream = nil
   checkHr(CreateStreamOnHGlobal(0, TRUE, addr stream), "CreateStreamOnHGlobal")
@@ -106,19 +111,27 @@ proc encodeWic*(frame: Frame, format: ImageFormat, quality: int = 80): EncodedIm
   checkHr(frameEnc.Initialize(propBag), "WIC Frame.Initialize")
   checkHr(frameEnc.SetSize(UINT(frame.width), UINT(frame.height)), "WIC Frame.SetSize")
 
-  var pixFmt =
-    if format == ifJpeg: GUID_WICPixelFormat24bppBGR
-    else: GUID_WICPixelFormat32bppBGRA
-  checkHr(frameEnc.SetPixelFormat(addr pixFmt), "WIC Frame.SetPixelFormat")
-
   if format == ifJpeg:
-    var bgr = bgraToBgr24(frame.bgra, frame.width, frame.height)
-    let stride = frame.width * 3
-    checkHr(
-      frameEnc.WritePixels(UINT(frame.height), UINT(stride), UINT(bgr.len), cast[ptr BYTE](addr bgr[0])),
-      "WIC Frame.WritePixels(JPEG)"
-    )
+    # Fast zero-copy path: try 32bppBGR directly (WIC JPEG ignores padding byte).
+    var pixFmt32 = GUID_WICPixelFormat32bppBGR
+    if SUCCEEDED(frameEnc.SetPixelFormat(addr pixFmt32)) and pixFmt32 == GUID_WICPixelFormat32bppBGR:
+      let stride = frame.width * 4
+      checkHr(
+        frameEnc.WritePixels(UINT(frame.height), UINT(stride), UINT(frame.bgra.len), cast[ptr BYTE](unsafeAddr frame.bgra[0])),
+        "WIC Frame.WritePixels(JPEG32)"
+      )
+    else:
+      var pixFmt24 = GUID_WICPixelFormat24bppBGR
+      checkHr(frameEnc.SetPixelFormat(addr pixFmt24), "WIC Frame.SetPixelFormat")
+      var bgr = bgraToBgr24(frame.bgra, frame.width, frame.height)
+      let stride = frame.width * 3
+      checkHr(
+        frameEnc.WritePixels(UINT(frame.height), UINT(stride), UINT(bgr.len), cast[ptr BYTE](addr bgr[0])),
+        "WIC Frame.WritePixels(JPEG24)"
+      )
   else:
+    var pixFmt = GUID_WICPixelFormat32bppBGRA
+    checkHr(frameEnc.SetPixelFormat(addr pixFmt), "WIC Frame.SetPixelFormat")
     let stride = frame.width * 4
     checkHr(
       frameEnc.WritePixels(UINT(frame.height), UINT(stride), UINT(frame.bgra.len), cast[ptr BYTE](unsafeAddr frame.bgra[0])),

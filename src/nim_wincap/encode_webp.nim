@@ -1,10 +1,10 @@
 ## Pure-Nim WebP encoder (VP8L lossless + VP8 lossy) via nimbase/image codecs.
 ## Imports only vp8l/vp8enc/buffer/color modules to avoid compiling unrelated codecs.
-## Compile with `-d:noWebp` to omit the WebP dependency completely.
+## Compile with `-d:withWebp` to opt into pure-Nim WebP encoding (disabled by default to keep binaries lean and fast).
 
 import ./types
 
-when not defined(noWebp):
+when defined(withWebp):
   import image/[buffer, color]
   import image/codecs/[vp8l, vp8enc]
 
@@ -57,6 +57,6 @@ when not defined(noWebp):
   proc webpSupported*(): bool {.inline.} = true
 else:
   proc encodeWebpFrame*(frame: Frame, lossless: bool = true, quality: int = 78): EncodedImage =
-    raise newException(WincapError, "WebP encoding was disabled at compile time (-d:noWebp).")
+    raise newException(WincapError, "WebP encoding is disabled by default; rebuild with -d:withWebp to enable it.")
 
   proc webpSupported*(): bool {.inline.} = false

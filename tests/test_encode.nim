@@ -1,6 +1,6 @@
 import std/[unittest]
 import ../src/nim_wincap/[types, encode_wic, encode_webp]
-when not defined(noWebp):
+when defined(withWebp):
   import image/codecs/vp8l
 
 proc makeTestUiFrame(w, h: int): Frame =
@@ -35,7 +35,7 @@ suite "encoders":
     # PNG magic: 89 50 4E 47
     check png.data[0] == 0x89'u8 and png.data[1] == 0x50'u8 and png.data[2] == 0x4E'u8 and png.data[3] == 0x47'u8
 
-  when not defined(noWebp):
+  when defined(withWebp):
     test "pure-Nim WebP encodes lossless VP8L and lossy VP8 with valid roundtrip":
       let f = makeTestUiFrame(320, 180)
       let wl = encodeWebpFrame(f, lossless = true)
@@ -50,5 +50,5 @@ suite "encoders":
       check char(wy.data[0]) == 'R' and char(wy.data[8]) == 'W'
       check decodeWebp(wy.data).ok
   else:
-    test "WebP reports disabled under -d:noWebp":
+    test "WebP is disabled by default without -d:withWebp":
       check not webpSupported()

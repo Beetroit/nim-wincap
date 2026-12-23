@@ -83,13 +83,15 @@ proc captureRegion*(c: var GdiCapturer, region: types.Rect): Frame =
       raise newException(WincapError, "BitBlt failed for region " & $region)
 
   let byteCount = w * h * 4
-  var buf = newSeq[uint8](byteCount)
+  var buf = newSeqUninitialized[uint8](byteCount)
   copyMem(addr buf[0], c.dibBits, byteCount)
-  # Ensure alpha channel is opaque (GDI leaves alpha undefined/0 in some surfaces).
-  var i = 3
-  while i < byteCount:
-    buf[i] = 255'u8
-    i += 4
+  # Ensure alpha channel is opaque using 64-bit word OR (2 pixels/iter).
+  let qwords = byteCount div 8
+  let p64 = cast[ptr UncheckedArray[uint64]](addr buf[0])
+  for k in 0 ..< qwords:
+    p64[k] = p64[k] or 0xFF000000FF000000'u64
+  if (byteCount and 4) != 0:
+    buf[byteCount - 1] = 255'u8
 
   Frame(
     width: w,

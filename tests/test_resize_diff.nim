@@ -70,3 +70,23 @@ suite "resize and diff":
     check res.changed
     check res.changedPct == 1.0
     check res.changedBbox.get() == Rect(left: 100, top: 100, right: 200, bottom: 200)
+
+  test "frameHash64 and computeDeltaCrop detect unchanged, delta, and full":
+    let base = makeSolidFrame(1280, 720, 240, 240, 240)
+    var small = base
+    small.paintRect(200, 150, 280, 220, 10, 80, 200)
+    check frameHash64(base) == frameHash64(base)
+    check frameHash64(base) != frameHash64(small)
+
+    let pUnch = computeDeltaCrop(base, base)
+    check pUnch.kind == dckUnchanged
+
+    let pDelta = computeDeltaCrop(base, small, padPx = 16, maxAreaRatio = 0.35)
+    check pDelta.kind == dckDelta
+    check pDelta.crop.contains(240, 180)
+    check pDelta.areaRatio < 0.25
+
+    var big = base
+    big.paintRect(0, 0, 1280, 720, 10, 20, 30)
+    let pFull = computeDeltaCrop(base, big, maxAreaRatio = 0.35)
+    check pFull.kind == dckFull

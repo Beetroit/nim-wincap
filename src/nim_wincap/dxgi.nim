@@ -1,6 +1,6 @@
 ## Safe Nim wrapper around DXGI Desktop Duplication (via embedded dxgi_shim.c).
 
-import std/[options, os, strutils]
+import std/[math, options, os, strutils]
 import ./types
 
 const dxgiIncludeDir = currentSourcePath().parentDir()
@@ -36,12 +36,14 @@ proc wincap_dxgi_get_output_rect(
   outRect: ptr CWincapRect
 ): int32 {.importc, cdecl, header: "dxgi_shim.h".}
 
-proc wincap_dxgi_acquire(
+proc wincap_dxgi_acquire_scaled(
   ctx: CWincapDxgiCtx,
   timeoutMs: uint32,
   crop: CWincapRect,
+  dstW, dstH: int32,
   dst: ptr uint8,
   dstByteLen: int32,
+  outActualW, outActualH, outUsedGpuScale: ptr int32,
   outDirtyRects: ptr CWincapRect,
   maxDirty: int32,
   outDirtyCount: ptr int32,
@@ -95,13 +97,14 @@ proc initDxgiCapturer*(target: Rect): DxgiCapturer =
 proc isOpen*(c: DxgiCapturer): bool {.inline.} =
   c.ctx != nil
 
-proc acquire*(
+proc acquireScaled*(
   c: var DxgiCapturer,
   region: Rect,
+  maxWidth: int = 0,
   timeoutMs: uint32 = 50
 ): DxgiAcquireResult =
-  ## Acquire the next frame within `timeoutMs`. Returns `dsTimeout` when the screen did not change.
-  ## On `dsAccessLost`, closes the duplication context so callers can recreate or fall back to GDI.
+  ## Acquire the next frame within `timeoutMs`, optionally hardware-downscaling on GPU
+  ## via D3D11 VideoProcessor directly into `maxWidth` before CPU readback.
   if c.ctx == nil:
     raise newException(WincapError, "DXGI capturer is closed.")
   let w = int(region.width)
@@ -109,19 +112,30 @@ proc acquire*(
   if w <= 0 or h <= 0:
     raise newException(WincapError, "Invalid DXGI capture region: " & $w & "x" & $h)
 
-  var buf = newSeq[uint8](w * h * 4)
+  let dstW = if maxWidth > 0 and w > maxWidth: maxWidth else: 0
+  let dstH = if dstW > 0: max(1, int(round(float(h) * float(dstW) / float(w)))) else: 0
+
+  var buf = newSeqUninitialized[uint8](w * h * 4)
   var dirtyRaw = newSeq[CWincapRect](MaxDirtyRects)
+  var actualW: int32 = 0
+  var actualH: int32 = 0
+  var usedGpu: int32 = 0
   var dirtyCount: int32 = 0
   var totalChanges: int32 = 0
   var hr: int32 = 0
   let crop = CWincapRect(left: region.left, top: region.top, right: region.right, bottom: region.bottom)
 
-  let rc = wincap_dxgi_acquire(
+  let rc = wincap_dxgi_acquire_scaled(
     c.ctx,
     timeoutMs,
     crop,
+    int32(dstW),
+    int32(dstH),
     addr buf[0],
     int32(buf.len),
+    addr actualW,
+    addr actualH,
+    addr usedGpu,
     addr dirtyRaw[0],
     MaxDirtyRects,
     addr dirtyCount,
@@ -136,6 +150,11 @@ proc acquire*(
     c.close()
     return DxgiAcquireResult(status: dsAccessLost, frame: none(Frame), totalChanges: 0)
   of WincapDxgiOk:
+    let fw = if actualW > 0: int(actualW) else: w
+    let fh = if actualH > 0: int(actualH) else: h
+    let needed = fw * fh * 4
+    if buf.len != needed:
+      buf.setLen(needed)
     var dirty: seq[Rect] = @[]
     for i in 0 ..< dirtyCount:
       dirty.add(Rect(
@@ -145,8 +164,8 @@ proc acquire*(
         bottom: dirtyRaw[i].bottom
       ))
     let f = Frame(
-      width: w,
-      height: h,
+      width: fw,
+      height: fh,
       bgra: move(buf),
       origin: region,
       backend: cbDxgi,
@@ -156,3 +175,11 @@ proc acquire*(
     return DxgiAcquireResult(status: dsOk, frame: some(f), totalChanges: int(totalChanges))
   else:
     raise newException(WincapError, "DXGI AcquireNextFrame failed (HRESULT=0x" & toHex(cast[uint32](hr)) & ").")
+
+proc acquire*(
+  c: var DxgiCapturer,
+  region: Rect,
+  timeoutMs: uint32 = 50
+): DxgiAcquireResult =
+  ## Acquire the next frame at native 1:1 resolution within `timeoutMs`.
+  c.acquireScaled(region, maxWidth = 0, timeoutMs = timeoutMs)

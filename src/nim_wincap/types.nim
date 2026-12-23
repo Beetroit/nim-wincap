@@ -49,6 +49,17 @@ type
     roiDiff*: float
     changedBbox*: Option[Rect]
 
+  DeltaCropKind* = enum
+    dckFull = "full"
+    dckDelta = "delta"
+    dckUnchanged = "unchanged"
+
+  DeltaCropPlan* = object
+    kind*: DeltaCropKind
+    crop*: Rect
+    areaRatio*: float
+    changedPct*: float
+
   MarkerStyle* = enum
     msNone
     msBracket   ## Hollow corner brackets around target (never covers small controls)
